@@ -35,6 +35,7 @@
 //usage:     "\n	-r[DIR]		Set root directory"
 //usage:     "\n	-w[DIR]		Set working directory"
 //usage:     "\n	-F		Don't fork before exec'ing PROG"
+//usage:     "\n	-c		Take uid, gid, groups and caps of the target (-t)"
 
 #include <sched.h>
 #ifndef CLONE_NEWUTS
@@ -73,6 +74,143 @@ DEFINE_STRUCT_CAPS;
 extern int capset(cap_user_header_t header, cap_user_data_t data);
 extern int capget(cap_user_header_t header, const cap_user_data_t data);
 
+
+#ifndef PR_CAP_AMBIENT
+# define PR_CAP_AMBIENT 47
+# define PR_CAP_AMBIENT_RAISE 2
+# define PR_CAP_AMBIENT_CLEAR_ALL 4
+#endif
+#ifndef PR_SET_NO_NEW_PRIVS
+# define PR_SET_NO_NEW_PRIVS 38
+#endif
+
+/* Credentials of the --target process, read before entering its namespaces. */
+struct target_creds {
+	uid_t ruid, euid, suid;
+	gid_t rgid, egid, sgid;
+	int ngroups;
+	gid_t *groups;
+	uint64_t ambient;
+	int no_new_privs;
+};
+
+/*
+ * Read uid, gid, supplementary groups, ambient caps and no_new_privs of a
+ * process from /proc/PID/status. Dies if the uid, gid or groups are missing,
+ * so that we never end up entering with our own credentials by mistake.
+ */
+static void read_target_creds(struct target_creds *tc, pid_t pid)
+{
+	char path[sizeof("/proc/%u/status") + sizeof(int)*3];
+	char *line;
+	FILE *fp;
+	unsigned have = 0;
+
+	memset(tc, 0, sizeof(*tc));
+	snprintf(path, sizeof(path), "/proc/%u/status", (unsigned)pid);
+	fp = xfopen_for_read(path);
+	while ((line = xmalloc_fgets(fp)) != NULL) {
+		unsigned long a, b, c;
+		unsigned long long amb;
+		int n;
+
+		if (sscanf(line, "Uid: %lu %lu %lu", &a, &b, &c) == 3) {
+			tc->ruid = a; tc->euid = b; tc->suid = c;
+			have |= 1;
+		} else if (sscanf(line, "Gid: %lu %lu %lu", &a, &b, &c) == 3) {
+			tc->rgid = a; tc->egid = b; tc->sgid = c;
+			have |= 2;
+		} else if (is_prefixed_with(line, "Groups:")) {
+			char *p = line + sizeof("Groups:") - 1;
+			char *end;
+
+			free(tc->groups);
+			tc->groups = NULL;
+			tc->ngroups = 0;
+			for (;;) {
+				unsigned long g = strtoul(p, &end, 10);
+				if (end == p)
+					break;
+				tc->groups = xrealloc_vector(tc->groups, 4, tc->ngroups);
+				tc->groups[tc->ngroups++] = g;
+				p = end;
+			}
+			have |= 4;
+		} else if (sscanf(line, "CapAmb: %llx", &amb) == 1) {
+			tc->ambient = amb;
+		} else if (sscanf(line, "NoNewPrivs: %d", &n) == 1) {
+			tc->no_new_privs = n;
+		}
+		free(line);
+	}
+	fclose(fp);
+	if (have != 7)
+		bb_error_msg_and_die("can't read uid, gid and groups of pid %u",
+				(unsigned)pid);
+}
+
+/*
+ * Give the current process the credentials of the target, so that the
+ * entered shell runs exactly as the target's first process. Any failure is
+ * fatal: we must never go on running with more privileges than the target.
+ */
+static void apply_target_creds(struct target_creds *tc, struct caps *capst,
+		int set_uid, int uid, int set_gid, int gid)
+{
+	int cap;
+
+	/* Bounding set: drop what the target has no cap for */
+	for (cap = 0; prctl(PR_CAPBSET_READ, cap) >= 0; cap++) {
+		__u32 keep = capst->data[CAP_TO_INDEX(cap)].effective
+			| capst->data[CAP_TO_INDEX(cap)].permitted
+			| capst->data[CAP_TO_INDEX(cap)].inheritable;
+
+		if (prctl(PR_CAPBSET_READ, cap) == 0)
+			continue;
+		if (keep & CAP_TO_MASK(cap))
+			continue;
+		if (prctl(PR_CAPBSET_DROP, cap))
+			bb_simple_perror_msg_and_die("droppriv");
+	}
+
+	/* Explicit -S/-G win over the target's ids */
+	if (set_gid)
+		tc->rgid = tc->egid = tc->sgid = gid;
+	if (set_uid)
+		tc->ruid = tc->euid = tc->suid = uid;
+
+	/* Groups and gids first: they need CAP_SETGID, lost with the uid */
+	if (setgroups(tc->ngroups, tc->groups) < 0)
+		bb_simple_perror_msg_and_die("setgroups");
+	if (setresgid(tc->rgid, tc->egid, tc->sgid) < 0)
+		bb_simple_perror_msg_and_die("setresgid");
+
+	/* Keep the permitted set across the switch away from uid 0 */
+	if (prctl(PR_SET_KEEPCAPS, 1) < 0)
+		bb_simple_perror_msg_and_die("keepcaps");
+	if (setresuid(tc->ruid, tc->euid, tc->suid) < 0)
+		bb_simple_perror_msg_and_die("setresuid");
+
+	/* Effective, permitted and inheritable sets of the target */
+	capst->header.pid = 0;
+	if (capset(&capst->header, capst->data))
+		bb_simple_perror_msg_and_die("capset");
+	if (prctl(PR_SET_KEEPCAPS, 0) < 0)
+		bb_simple_perror_msg_and_die("keepcaps");
+
+	/* Ambient set: it was cleared by the uid switch, raise the target's */
+	if (prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0) < 0)
+		bb_simple_perror_msg_and_die("ambient caps");
+	for (cap = 0; cap < 64; cap++) {
+		if (!(tc->ambient & (1ULL << cap)))
+			continue;
+		if (prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_RAISE, cap, 0, 0) < 0)
+			bb_simple_perror_msg_and_die("ambient caps");
+	}
+
+	if (tc->no_new_privs && prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0)
+		bb_simple_perror_msg_and_die("no_new_privs");
+}
 
 struct namespace_descr {
 	int flag;		/* value passed to setns() */
@@ -191,9 +329,8 @@ int nsenter_main(int argc UNUSED_PARAM, char **argv)
 	int uid = 0;
 	int gid = 0;
 	struct caps capst;
-	unsigned securebits;
-	__u32 bounds;
-	int cap = 0;
+	struct target_creds tcreds;
+	unsigned explicit_ids = 0;
 
 	memset(ns_ctx_list, 0, sizeof(ns_ctx_list));
 
@@ -228,15 +365,18 @@ int nsenter_main(int argc UNUSED_PARAM, char **argv)
 	}
 
 	/*
-	 * Lets gather caps info from target pid before switching NS if --caps is used
+	 * Lets gather caps and credentials from target pid before switching NS
+	 * if --caps is used
 	 */
 	if ((opts & OPT_cap) && (opts & OPT_target)) {
-		int ret;
 		getcaps(&capst);
 
 		capst.header.pid = target_pid;
 		if (capget(&capst.header, capst.data))
 			bb_simple_perror_msg_and_die("capget");
+		read_target_creds(&tcreds, target_pid);
+		/* Only ids asked for on the command line override the target's */
+		explicit_ids = opts & (OPT_setuid | OPT_setgid);
 	}
 
 
@@ -307,44 +447,15 @@ int nsenter_main(int argc UNUSED_PARAM, char **argv)
 	}
 
 	/*
-	 * Entering the namespace with caps matching the target
+	 * Entering the namespace with the credentials of the target: ids,
+	 * groups and caps
 	 */
 	if ((opts & OPT_cap) && (opts & OPT_target)) {
-		int ret;
-
-		/* XXX: fix securebits
-		securebits = prctl(PR_GET_SECUREBITS);
-		securebits |= SECBIT_NOROOT;
-		*/
-
-		while ((ret = prctl(PR_CAPBSET_READ, cap)) >= 0) {
-			// if we dont have a cap in bounding set, we don't
-			// need to think about
-			// dropinning it
-			if (!ret)
-				goto next;
-
-			// new bounds will be effective | permitted | inheritable of the target pid
-			bounds = capst.data[CAP_TO_INDEX(cap)].effective
-				| capst.data[CAP_TO_INDEX(cap)].permitted \
-				| capst.data[CAP_TO_INDEX(cap)].inheritable;
-
-			__u32 m = CAP_TO_MASK(cap);
-			if ((bounds & CAP_TO_MASK(cap)) == CAP_TO_MASK(cap))
-				goto next;
-
-			// printf("DROPPING bounding cap: %d\n", cap);
-			if (prctl(PR_CAPBSET_DROP, cap))
-				bb_simple_perror_msg_and_die("droppriv");
-		next:
-			cap++;
-		}
-
-		/* XXX: need to fix securebits to adjust to whatever --target has ...
-		// set any securebits we have determined
-		if (prctl(PR_SET_SECUREBITS, securebits))
-			bb_simple_perror_msg_and_die("securebits");
-		*/
+		apply_target_creds(&tcreds, &capst,
+				explicit_ids & OPT_setuid, uid,
+				explicit_ids & OPT_setgid, gid);
+		/* Done: don't let the generic -S/-G code below touch them */
+		opts &= ~(OPT_setuid | OPT_setgid);
 	}
 
 	if (opts & OPT_setgid) {
