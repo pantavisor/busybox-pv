@@ -91,6 +91,8 @@ struct target_creds {
 	int ngroups;
 	gid_t *groups;
 	uint64_t ambient;
+	uint64_t bounding;
+	int have_bounding;
 	int no_new_privs;
 };
 
@@ -138,6 +140,9 @@ static void read_target_creds(struct target_creds *tc, pid_t pid)
 			have |= 4;
 		} else if (sscanf(line, "CapAmb: %llx", &amb) == 1) {
 			tc->ambient = amb;
+		} else if (sscanf(line, "CapBnd: %llx", &amb) == 1) {
+			tc->bounding = amb;
+			tc->have_bounding = 1;
 		} else if (sscanf(line, "NoNewPrivs: %d", &n) == 1) {
 			tc->no_new_privs = n;
 		}
@@ -159,15 +164,24 @@ static void apply_target_creds(struct target_creds *tc, struct caps *capst,
 {
 	int cap;
 
-	/* Bounding set: drop what the target has no cap for */
+	/*
+	 * Bounding set: drop what the target does not have. Without CapBnd
+	 * in the status file, fall back to its effective, permitted and
+	 * inheritable caps.
+	 */
 	for (cap = 0; prctl(PR_CAPBSET_READ, cap) >= 0; cap++) {
-		__u32 keep = capst->data[CAP_TO_INDEX(cap)].effective
-			| capst->data[CAP_TO_INDEX(cap)].permitted
-			| capst->data[CAP_TO_INDEX(cap)].inheritable;
+		int keep;
 
 		if (prctl(PR_CAPBSET_READ, cap) == 0)
 			continue;
-		if (keep & CAP_TO_MASK(cap))
+		if (tc->have_bounding)
+			keep = cap < 64 && (tc->bounding & (1ULL << cap));
+		else
+			keep = (capst->data[CAP_TO_INDEX(cap)].effective
+				| capst->data[CAP_TO_INDEX(cap)].permitted
+				| capst->data[CAP_TO_INDEX(cap)].inheritable)
+				& CAP_TO_MASK(cap);
+		if (keep)
 			continue;
 		if (prctl(PR_CAPBSET_DROP, cap))
 			bb_simple_perror_msg_and_die("droppriv");
