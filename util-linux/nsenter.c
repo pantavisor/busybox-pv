@@ -90,6 +90,7 @@ struct target_creds {
 	gid_t rgid, egid, sgid;
 	int ngroups;
 	gid_t *groups;
+	uint64_t eff, perm, inh;
 	uint64_t ambient;
 	uint64_t bounding;
 	int have_bounding;
@@ -97,20 +98,23 @@ struct target_creds {
 };
 
 /*
- * Read uid, gid, supplementary groups, ambient caps and no_new_privs of a
- * process from /proc/PID/status. Dies if the uid, gid or groups are missing,
- * so that we never end up entering with our own credentials by mistake.
+ * Read uid, gid, supplementary groups, caps and no_new_privs of a process
+ * from its status file, opened relative to the /proc/PID directory fd. Dies
+ * if any of them is missing, so that we never end up entering with our own
+ * credentials by mistake.
  */
-static void read_target_creds(struct target_creds *tc, pid_t pid)
+static void read_target_creds(struct target_creds *tc, int procfd)
 {
-	char path[sizeof("/proc/%u/status") + sizeof(int)*3];
 	char *line;
 	FILE *fp;
 	unsigned have = 0;
+	int fd;
 
 	memset(tc, 0, sizeof(*tc));
-	snprintf(path, sizeof(path), "/proc/%u/status", (unsigned)pid);
-	fp = xfopen_for_read(path);
+	fd = openat(procfd, "status", O_RDONLY);
+	if (fd < 0)
+		bb_simple_perror_msg_and_die("can't open status of target");
+	fp = xfdopen_for_read(fd);
 	while ((line = xmalloc_fgets(fp)) != NULL) {
 		unsigned long a, b, c;
 		unsigned long long amb;
@@ -138,6 +142,15 @@ static void read_target_creds(struct target_creds *tc, pid_t pid)
 				p = end;
 			}
 			have |= 4;
+		} else if (sscanf(line, "CapInh: %llx", &amb) == 1) {
+			tc->inh = amb;
+			have |= 8;
+		} else if (sscanf(line, "CapPrm: %llx", &amb) == 1) {
+			tc->perm = amb;
+			have |= 16;
+		} else if (sscanf(line, "CapEff: %llx", &amb) == 1) {
+			tc->eff = amb;
+			have |= 32;
 		} else if (sscanf(line, "CapAmb: %llx", &amb) == 1) {
 			tc->ambient = amb;
 		} else if (sscanf(line, "CapBnd: %llx", &amb) == 1) {
@@ -149,9 +162,23 @@ static void read_target_creds(struct target_creds *tc, pid_t pid)
 		free(line);
 	}
 	fclose(fp);
-	if (have != 7)
-		bb_error_msg_and_die("can't read uid, gid and groups of pid %u",
-				(unsigned)pid);
+	if (have != 63)
+		bb_simple_error_msg_and_die("can't read uid, gid, groups and caps of target");
+}
+
+/* Same status twice: nothing may have changed between the two reads */
+static int creds_equal(const struct target_creds *a, const struct target_creds *b)
+{
+	return a->ruid == b->ruid && a->euid == b->euid && a->suid == b->suid
+		&& a->rgid == b->rgid && a->egid == b->egid && a->sgid == b->sgid
+		&& a->ngroups == b->ngroups
+		&& (a->ngroups == 0 || memcmp(a->groups, b->groups,
+				a->ngroups * sizeof(gid_t)) == 0)
+		&& a->eff == b->eff && a->perm == b->perm && a->inh == b->inh
+		&& a->ambient == b->ambient
+		&& a->have_bounding == b->have_bounding
+		&& a->bounding == b->bounding
+		&& a->no_new_privs == b->no_new_privs;
 }
 
 /*
@@ -177,10 +204,7 @@ static void apply_target_creds(struct target_creds *tc, struct caps *capst,
 		if (tc->have_bounding)
 			keep = cap < 64 && (tc->bounding & (1ULL << cap));
 		else
-			keep = (capst->data[CAP_TO_INDEX(cap)].effective
-				| capst->data[CAP_TO_INDEX(cap)].permitted
-				| capst->data[CAP_TO_INDEX(cap)].inheritable)
-				& CAP_TO_MASK(cap);
+			keep = cap < 64 && ((tc->eff | tc->perm | tc->inh) & (1ULL << cap));
 		if (keep)
 			continue;
 		if (prctl(PR_CAPBSET_DROP, cap))
@@ -206,6 +230,12 @@ static void apply_target_creds(struct target_creds *tc, struct caps *capst,
 		bb_simple_perror_msg_and_die("setresuid");
 
 	/* Effective, permitted and inheritable sets of the target */
+	capst->data[0].effective = tc->eff;
+	capst->data[0].permitted = tc->perm;
+	capst->data[0].inheritable = tc->inh;
+	capst->data[1].effective = tc->eff >> 32;
+	capst->data[1].permitted = tc->perm >> 32;
+	capst->data[1].inheritable = tc->inh >> 32;
 	capst->header.pid = 0;
 	if (capset(&capst->header, capst->data))
 		bb_simple_perror_msg_and_die("capset");
@@ -309,7 +339,7 @@ static const char nsenter_longopts[] ALIGN1 =
  * NULL) the routine builds a path to a procfs file using the following
  * template: '/proc/<target_pid>/<target_file>'.
  */
-static int open_by_path_or_target(const char *path,
+static int open_by_path_or_target(const char *path, int procfd,
 				  pid_t target_pid, const char *target_file)
 {
 	char proc_path_buf[sizeof("/proc/%u/1234567890") + sizeof(int)*3];
@@ -320,6 +350,14 @@ static int open_by_path_or_target(const char *path,
 			 * "nsenter -p PROG" - neither -pFILE nor -tPID given.
 			 */
 			bb_show_usage();
+		}
+		if (procfd >= 0) {
+			/* relative to the /proc/PID fd opened once in main() */
+			int fd = openat(procfd, target_file, O_RDONLY);
+			if (fd < 0)
+				bb_perror_msg_and_die("can't open '/proc/%u/%s'",
+						(unsigned)target_pid, target_file);
+			return fd;
 		}
 		snprintf(proc_path_buf, sizeof(proc_path_buf),
 			 "/proc/%u/%s", (unsigned)target_pid, target_file);
@@ -338,7 +376,7 @@ int nsenter_main(int argc UNUSED_PARAM, char **argv)
 	const char *wd_str = NULL;
 	struct namespace_ctx ns_ctx_list[NS_COUNT];
 	int setgroups_failed;
-	int root_fd, wd_fd;
+	int root_fd, wd_fd, procfd = -1;
 	int target_pid = 0;
 	int uid = 0;
 	int gid = 0;
@@ -361,12 +399,22 @@ int nsenter_main(int argc UNUSED_PARAM, char **argv)
 	);
 	argv += optind;
 
+	/* --caps needs the target to take the credentials from */
+	if ((opts & OPT_cap) && !(opts & OPT_target))
+		bb_show_usage();
+	if ((opts & OPT_cap) && target_pid > 0) {
+		char path[sizeof("/proc/%u") + sizeof(int)*3];
+
+		snprintf(path, sizeof(path), "/proc/%u", (unsigned)target_pid);
+		procfd = xopen(path, O_RDONLY | O_DIRECTORY);
+	}
+
 	root_fd = wd_fd = -1;
 	if (opts & OPT_root)
-		root_fd = open_by_path_or_target(root_dir_str,
+		root_fd = open_by_path_or_target(root_dir_str, procfd,
 						 target_pid, "root");
 	if (opts & OPT_wd)
-		wd_fd = open_by_path_or_target(wd_str, target_pid, "cwd");
+		wd_fd = open_by_path_or_target(wd_str, procfd, target_pid, "cwd");
 
 	for (i = 0; i < NS_COUNT; i++) {
 		const struct namespace_descr *ns = &ns_list[i];
@@ -374,7 +422,7 @@ int nsenter_main(int argc UNUSED_PARAM, char **argv)
 
 		ns_ctx->fd = -1;
 		if (opts & (1 << i))
-			ns_ctx->fd = open_by_path_or_target(ns_ctx->path,
+			ns_ctx->fd = open_by_path_or_target(ns_ctx->path, procfd,
 					target_pid, ns->ns_nsfile8);
 	}
 
@@ -382,13 +430,10 @@ int nsenter_main(int argc UNUSED_PARAM, char **argv)
 	 * Lets gather caps and credentials from target pid before switching NS
 	 * if --caps is used
 	 */
-	if ((opts & OPT_cap) && (opts & OPT_target)) {
+	if (procfd >= 0) {
+		/* only the header (version) is used from our own caps */
 		getcaps(&capst);
-
-		capst.header.pid = target_pid;
-		if (capget(&capst.header, capst.data))
-			bb_simple_perror_msg_and_die("capget");
-		read_target_creds(&tcreds, target_pid);
+		read_target_creds(&tcreds, procfd);
 		/* Only ids asked for on the command line override the target's */
 		explicit_ids = opts & (OPT_setuid | OPT_setgid);
 	}
@@ -449,7 +494,7 @@ int nsenter_main(int argc UNUSED_PARAM, char **argv)
 	 * explicitly requested by the user not to.
 	 */
 	if (!(opts & OPT_nofork) && (opts & OPT_pid)) {
-		pid_t pid = xvfork();
+		pid_t pid = xfork();
 		if (pid > 0) {
 			/* Parent */
 			int exit_status = wait_for_exitstatus(pid);
@@ -464,7 +509,14 @@ int nsenter_main(int argc UNUSED_PARAM, char **argv)
 	 * Entering the namespace with the credentials of the target: ids,
 	 * groups and caps
 	 */
-	if ((opts & OPT_cap) && (opts & OPT_target)) {
+	if (procfd >= 0) {
+		struct target_creds again;
+
+		/* the target must not have changed credentials since we read them */
+		read_target_creds(&again, procfd);
+		if (!creds_equal(&tcreds, &again))
+			bb_simple_error_msg_and_die("credentials of the target changed");
+		close(procfd);
 		apply_target_creds(&tcreds, &capst,
 				explicit_ids & OPT_setuid, uid,
 				explicit_ids & OPT_setgid, gid);
