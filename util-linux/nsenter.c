@@ -35,7 +35,8 @@
 //usage:     "\n	-r[DIR]		Set root directory"
 //usage:     "\n	-w[DIR]		Set working directory"
 //usage:     "\n	-F		Don't fork before exec'ing PROG"
-//usage:     "\n	-c		Take uid, gid, groups and caps of the target (-t)"
+//usage:     "\n	-c		Take uid, gid, groups and caps of the target (-t);"
+//usage:     "\n\t\t\twithout -t, run PROG unchanged"
 //usage:     "\n\t\t\tNot with -U, -S, -G or --preserve-credentials"
 
 #include <sched.h>
@@ -435,11 +436,6 @@ int nsenter_main(int argc UNUSED_PARAM, char **argv)
 	argv += optind;
 
 	if (opts & OPT_cap) {
-		char path[sizeof("/proc/%u") + sizeof(int)*3];
-
-		/* the target to take the credentials from */
-		if (!(opts & OPT_target) || target_pid <= 0)
-			bb_show_usage();
 		/* the target's ids are not ours to override or translate */
 		if (opts & (OPT_user | OPT_setuid | OPT_setgid | OPT_prescred))
 			bb_show_usage();
@@ -448,9 +444,18 @@ int nsenter_main(int argc UNUSED_PARAM, char **argv)
 		if (opts & OPT_pid)
 			bb_show_usage();
 #endif
+		/*
+		 * Without a target (no -t, or -t 0) there is nothing to take
+		 * credentials from: run PROG unchanged, as older versions did,
+		 * so that "nsenter --caps PROG" can be used to test for --caps.
+		 * procfd stays -1 and nothing below touches the credentials.
+		 */
+		if ((opts & OPT_target) && target_pid > 0) {
+			char path[sizeof("/proc/%u") + sizeof(int)*3];
 
-		snprintf(path, sizeof(path), "/proc/%u", (unsigned)target_pid);
-		procfd = xopen(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+			snprintf(path, sizeof(path), "/proc/%u", (unsigned)target_pid);
+			procfd = xopen(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+		}
 	}
 
 	root_fd = wd_fd = -1;
